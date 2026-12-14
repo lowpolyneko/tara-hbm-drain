@@ -10,6 +10,7 @@
 #define PAGE_ORDER 13                   /* hpage_pmd_size = 512 MiB      */
 #define BLOCK_PAGES (1UL << PAGE_ORDER) /* 8192                          */
 #define BLOCK_BYTES (BLOCK_PAGES << PAGE_SHIFT)
+#define MIN_REFILL_PAGES (2UL * BLOCK_PAGES)
 
 #define NGPU ((int)(sizeof gpu_node / sizeof gpu_node[0]))
 static const int gpu_node[] = {4, 12, 20, 28};
@@ -18,13 +19,16 @@ struct pcp {
   unsigned long cpu, total, free;
 };
 
-static void pin(int cpu) {
+static int pin(int cpu) {
   struct bitmask *m = numa_allocate_cpumask();
+  int rc;
 
   numa_bitmask_setbit(m, cpu);
-  if (numa_sched_setaffinity(0, m) != 0)
+  rc = numa_sched_setaffinity(0, m);
+  if (rc != 0)
     fprintf(stderr, "cpu %d: sched_setaffinity: %s\n", cpu, strerror(errno));
   numa_bitmask_free(m);
+  return rc;
 }
 
 /*
@@ -108,7 +112,12 @@ static void *map_block(int node) {
     return NULL;
   }
   numa_bitmask_free(nm);
-  madvise(p, BLOCK_BYTES, MADV_HUGEPAGE);
+  if (madvise(p, BLOCK_BYTES, MADV_HUGEPAGE) != 0) {
+    fprintf(stderr, "node %d: madvise(MADV_HUGEPAGE): %s\n", node,
+            strerror(errno));
+    munmap(p, BLOCK_BYTES);
+    return NULL;
+  }
   memset(p, 0, BLOCK_BYTES); /* writing maps the zero page */
 
   return p;
@@ -128,22 +137,61 @@ static unsigned long drain_node(int node) {
     before = pcp_counts(node, cpu);
     if (before.cpu < BLOCK_PAGES)
       continue; /* not a whole pageblock */
-    pin(cpu);
+    if (pin(cpu) != 0)
+      continue;
     p = map_block(node);
-    if (p != NULL) {
-      munmap(p, BLOCK_BYTES);
-      after = pcp_counts(node, cpu);
-      printf("  node %d cpu %3d  %lu -> %lu  node free %lu -> %lu\n", node, cpu,
-             before.cpu, after.cpu, before.free, after.free);
-      drained += before.cpu > after.cpu ? before.cpu - after.cpu : 0;
-    }
+    if (p == NULL)
+      continue;
+
+    munmap(p, BLOCK_BYTES);
+    after = pcp_counts(node, cpu);
+    printf("  node %d cpu %3d  %lu -> %lu  node free %lu -> %lu\n", node, cpu,
+           before.cpu, after.cpu, before.free, after.free);
+    drained += before.cpu > after.cpu ? before.cpu - after.cpu : 0;
   }
   return drained;
 }
 
-int main(void) {
-  unsigned long total = 0, drained = 0;
-  int i;
+/*
+ * Seed every PCP list below one pageblock on the node, one per CPU.
+ */
+static unsigned long seed_node(int node) {
+  unsigned long seeded = 0;
+  int cpu, n = numa_num_configured_cpus();
+
+  for (cpu = 0; cpu < n; cpu++) {
+    struct pcp before, after;
+    void *p;
+
+    before = pcp_counts(node, cpu);
+    if (before.cpu >= BLOCK_PAGES)
+      continue; /* already holds a whole pageblock */
+    if (before.free < MIN_REFILL_PAGES)
+      break; /* too little memory left for the two-pageblock refill */
+    if (pin(cpu) != 0)
+      continue;
+    p = map_block(node);
+    if (p == NULL)
+      continue;
+
+    munmap(p, BLOCK_BYTES);
+    after = pcp_counts(node, cpu);
+    printf("  node %d cpu %3d  %lu -> %lu  node free %lu -> %lu\n", node, cpu,
+           before.cpu, after.cpu, before.free, after.free);
+    seeded += after.cpu > before.cpu ? after.cpu - before.cpu : 0;
+  }
+  return seeded;
+}
+
+int main(int argc, char **argv) {
+  unsigned long total = 0, changed = 0;
+  int i, seed;
+
+  if (argc > 2 || (argc == 2 && strcmp(argv[1], "--seed") != 0)) {
+    fprintf(stderr, "Usage: %s [--seed]\n", argv[0]);
+    return 2;
+  }
+  seed = argc == 2;
 
   for (i = 0; i < NGPU; i++) {
     struct pcp s = pcp_counts(gpu_node[i], -1);
@@ -156,9 +204,9 @@ int main(void) {
          total << PAGE_SHIFT >> 20);
 
   for (i = 0; i < NGPU; i++)
-    drained += drain_node(gpu_node[i]);
+    changed += seed ? seed_node(gpu_node[i]) : drain_node(gpu_node[i]);
 
-  printf("\ndrained %lu pages (%lu MiB)\n", drained,
-         drained << PAGE_SHIFT >> 20);
+  printf("\n%s %lu pages (%lu MiB)\n", seed ? "seeded" : "drained", changed,
+         changed << PAGE_SHIFT >> 20);
   return 0;
 }
